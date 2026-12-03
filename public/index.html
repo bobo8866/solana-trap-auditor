@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Solana Long-Tail Liquidity & Trap Auditor</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Solana Trap Auditor <span class="ver-tag">v2.2</span></h1>
+        <p class="subtitle">Long-Tail Liquidity, Insider Exit & Bagholder Diagnostics · CoinGecko Analyst API</p>
+      </div>
+    </div>
+
+    <form id="searchForm" class="search-bar">
+      <input id="searchInput" type="text" placeholder="Paste any Solana token/pool address or symbol (e.g. BONK, JUP)..." autocomplete="off" />
+      <button type="submit" class="btn primary">Audit</button>
+    </form>
+
+    <div class="header-actions">
+      <button id="toggleWalletDrawerBtn" class="btn accent-outline" type="button">Wallet Bag Scanner</button>
+      <button id="walletBtn" class="btn ghost" type="button">Connect Phantom</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="scanner-panel">
+      <div class="panel-head">
+        <h2>Solana Long-Tail Scanner</h2>
+        <button id="refreshBtn" class="btn mini" type="button">Refresh</button>
+      </div>
+
+      <div class="filter-tabs" id="filterTabs">
+        <button class="tab active" data-sort="h24_trending" data-mode="default">Trending 24h</button>
+        <button class="tab" data-sort="h24_trending" data-mode="traps">Highest Risk</button>
+        <button class="tab" data-sort="h24_volume_usd_desc" data-mode="default">Top Volume</button>
+        <button class="tab" data-sort="pool_created_at_desc" data-mode="default">New Pools</button>
+      </div>
+
+      <div class="liq-strip">
+        <label>Liq Range:
+          <select id="liqFilter">
+            <option value="5000,5000000" selected>$5k – $5M (Long-Tail)</option>
+            <option value="1000,250000">$1k – $250k (Micro Traps)</option>
+            <option value="50000,20000000">$50k – $20M (Mid-Cap)</option>
+          </select>
+        </label>
+        <span id="poolCount" class="muted">Loading...</span>
+      </div>
+
+      <div id="poolList" class="pool-list"></div>
+    </aside>
+
+    <section class="audit-panel" id="auditPanel">
+      <div id="walletDrawer" class="wallet-drawer hidden">
+        <div class="card-head">
+          <h3>Solana Wallet Exit-Risk Scanner (Read-Only RPC + CoinGecko Batch Pricing)</h3>
+          <button id="closeWalletDrawerBtn" class="btn mini" type="button">Close</button>
+        </div>
+        <div class="wallet-controls">
+          <input id="walletAddrInput" type="text" placeholder="Paste any Solana wallet address or click Demo Whale..." />
+          <button id="scanWalletBtn" class="btn primary" type="button">Scan Holdings</button>
+          <button id="scanPoolWhaleBtn" class="btn" type="button">Demo: Scan Pool Top Holder</button>
+        </div>
+        <div id="walletStatus" class="muted" style="margin-top:8px;">Ranks up to 90 SPL balances by real USD value, filters dust, and computes exact position exit slippage.</div>
+        <div id="walletResult" class="hidden" style="margin-top:12px;">
+          <div class="wallet-summary" id="walletSummary"></div>
+          <div class="table-wrap" style="margin-top:10px; max-height:240px;">
+            <table>
+              <thead>
+                <tr><th>Token</th><th>Bag Value</th><th>Pool Liq</th><th>Exit Slip (CPMM Est.)</th><th>Screen Risk</th><th>Action</th></tr>
+              </thead>
+              <tbody id="walletBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="auditLoading" class="empty-state">
+        Select any Solana long-tail pool on the left—or paste a token address above—to run a 4-dimension CoinGecko Analyst audit.
+      </div>
+
+      <div id="auditContent" class="hidden">
+        <div class="audit-hero">
+          <div class="token-id">
+            <img id="tokImg" class="tok-img hidden" alt="" />
+            <div id="tokAvatar" class="tok-avatar hidden">?</div>
+            <div>
+              <div class="tok-title-row">
+                <h2 id="tokPair">-</h2>
+                <span id="tokDex" class="pill">-</span>
+                <span id="matureBadge" class="pill pill-ok hidden">MATURE POOL</span>
+                <span id="verdictBadge" class="verdict-badge">-</span>
+              </div>
+              <div class="tok-meta">
+                <span id="tokPrice">-</span>
+                <span id="tokChg24">-</span>
+                <span id="tokAddr" class="mono muted">-</span>
+              </div>
+              <div class="hero-tools">
+                <button id="copyAlertBtn" class="btn mini accent-outline" type="button">Copy X Alert</button>
+                <button id="exportJsonBtn" class="btn mini" type="button">Export JSON</button>
+                <a id="solscanLink" class="btn mini link-btn" href="#" target="_blank" rel="noreferrer">Solscan</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="score-box">
+            <div class="score-label">TRAP RISK SCORE</div>
+            <div id="scoreVal" class="score-num">0</div>
+            <div class="score-sub">/ 100 (higher = riskier)</div>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi"><span class="k">Pool Liquidity</span><strong id="kLiq">-</strong><small id="kFdvLiq">-</small></div>
+          <div class="kpi"><span class="k">$5k Exit (CPMM Est.)</span><strong id="kSlip5">-</strong><small id="kSlip10">-</small></div>
+          <div class="kpi"><span class="k">24h Vol / Liq</span><strong id="kVolLiq">-</strong><small id="kTxRatio">-</small></div>
+          <div class="kpi"><span class="k">Non-LP Top-10</span><strong id="kTop10">-</strong><small id="kHolders">-</small></div>
+          <div class="kpi"><span class="k">Smart-Money Exit (Ex-MEV)</span><strong id="kSold">-</strong><small id="kRealized">-</small></div>
+        </div>
+
+        <div class="card findings-card">
+          <div class="card-head">
+            <h3>Quantitative Audit Findings</h3>
+            <span id="divTag" class="pill">-</span>
+          </div>
+          <ul id="findingsList" class="findings-list"></ul>
+        </div>
+
+        <div class="charts-grid">
+          <div class="card chart-wide">
+            <div class="card-head">
+              <h3>Price vs. Holder Count Divergence (Dual-Axis · CoinGecko OHLCV + Holders Chart)</h3>
+              <span class="muted">Detect pumps without holder growth or post-dump bagholder lock-ins</span>
+            </div>
+            <div id="chartDivergence" class="chart-box tall"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>4-Dimension Trap Risk Radar</h3>
+              <span class="muted">0–25 risk points per axis</span>
+            </div>
+            <div id="chartRadar" class="chart-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>CPMM Conservative Slippage Ladder</h3>
+              <label class="inline-sim">Custom Sell $:
+                <input id="customSell" type="number" value="15000" min="100" step="1000" />
+                <span id="customSlipOut" class="mono">-</span>
+              </label>
+            </div>
+            <div id="chartSlippage" class="chart-box"></div>
+          </div>
+
+          <div class="card chart-wide">
+            <div class="card-head">
+              <h3>Top-10 Profitable Traders: Realized vs. Unrealized PnL (CoinGecko Analyst)</h3>
+              <span class="muted">MEV bots tagged separately so human smart-money exits stay unpolluted</span>
+            </div>
+            <div id="chartTraders" class="chart-box"></div>
+          </div>
+        </div>
+
+        <div class="tables-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Top-15 Token Holders (LP / Vaults Auto-Tagged)</h3>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>#</th><th>Address / Label</th><th>Type</th><th>Supply %</th><th>Value</th></tr></thead>
+                <tbody id="holdersBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Top-10 Traders (Insiders, CEX-Xfer & MEV Tagged)</h3>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Wallet & Tag</th><th>Realized</th><th>Unrealized</th><th>Sold %</th><th>B / S</th></tr></thead>
+                <tbody id="tradersBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
