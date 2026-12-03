@@ -1,0 +1,14 @@
+{
+  "name": "solana-trap-auditor",
+  "version": "2.3.0",
+  "description": "Zero-dependency quantitative Solana long-tail liquidity, exit-slippage, Mint/Freeze honeypot, insider dumping, and wallet bagholder diagnostic terminal powered by CoinGecko Analyst API.",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "license": "MIT"
+}

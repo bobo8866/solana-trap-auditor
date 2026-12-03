@@ -252,6 +252,8 @@ td a:hover { text-decoration: underline; }
 .role-hold { background: rgba(34, 197, 94, 0.16); color: #86efac; }
 
 @media (max-width: 1100px) {
+  .topbar { flex-wrap: wrap; padding: 10px 14px; }
+  .search-bar { order: 3; max-width: 100%; width: 100%; }
   .layout { grid-template-columns: 1fr; }
   .scanner-panel { height: auto; position: static; max-height: 420px; }
   .kpi-grid, .wallet-summary { grid-template-columns: repeat(2, 1fr); }

@@ -8,6 +8,7 @@ const state = {
   currentAudit: null,
   connectedWallet: null,
   auditSeq: 0,
+  poolsAbort: null,
   charts: {},
 };
 
@@ -23,6 +24,17 @@ function esc(val) {
 function safeHttpsUrl(url, fallback = '#') {
   const s = String(url || '').trim();
   return /^https:\/\//i.test(s) ? s : fallback;
+}
+
+async function fetchJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
+    throw new Error(`Upstream HTTP ${res.status} (service starting or busy — please retry)`);
+  }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
 }
 
 function fmtUsd(v) {
@@ -94,20 +106,23 @@ function setTokenAvatar(imageUrl, symbol) {
 }
 
 async function loadPools() {
+  if (state.poolsAbort) state.poolsAbort.abort();
+  const controller = new AbortController();
+  state.poolsAbort = controller;
+
   const [minLiq, maxLiq] = $('liqFilter').value.split(',');
   $('poolCount').textContent = 'Scanning Solana...';
   $('poolList').innerHTML = '<div class="muted" style="padding:16px">Fetching CoinGecko Megafilter...</div>';
   try {
     const qs = new URLSearchParams({ sort: state.sort, mode: state.mode, min_liq: minLiq, max_liq: maxLiq });
-    const res = await fetch(`/api/pools?${qs}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to load pools');
+    const data = await fetchJson(`/api/pools?${qs}`, { signal: controller.signal });
     state.pools = data.pools || [];
     renderPoolList(state.pools);
     if (state.pools.length && !state.activePool) {
       selectPool(state.pools[0]);
     }
   } catch (err) {
+    if (err.name === 'AbortError') return;
     $('poolList').innerHTML = `<div class="neg" style="padding:16px">Error: ${esc(err.message)}</div>`;
   }
 }
@@ -151,11 +166,9 @@ async function selectPool(p) {
   $('auditLoading').textContent = `Running 4-dimension CoinGecko Analyst audit for ${p.pairName}...`;
 
   try {
-    const qs = new URLSearchParams({ pool: p.poolAddress, token: p.tokenAddress || '' });
-    const res = await fetch(`/api/audit?${qs}`);
-    const data = await res.json();
+    const qs = new URLSearchParams({ pool: p.poolAddress });
+    const data = await fetchJson(`/api/audit?${qs}`);
     if (reqId !== state.auditSeq) return;
-    if (!res.ok) throw new Error(data.error || 'Audit failed');
     state.currentAudit = data;
 
     // Sync exact deep audit score back to the scanner card so left & right match
@@ -460,9 +473,7 @@ async function scanWallet(address) {
   $('walletResult').classList.add('hidden');
 
   try {
-    const res = await fetch(`/api/wallet?address=${encodeURIComponent(addr)}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Wallet scan failed');
+    const data = await fetchJson(`/api/wallet?address=${encodeURIComponent(addr)}`);
     renderWalletResult(data);
   } catch (err) {
     $('walletStatus').textContent = `Wallet scan error: ${err.message}`;
@@ -568,9 +579,7 @@ $('searchForm').addEventListener('submit', async (e) => {
   if (!q) return;
   $('poolCount').textContent = 'Searching...';
   try {
-    const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Search failed');
+    const data = await fetchJson(`/api/search?q=${encodeURIComponent(q)}`);
     state.pools = data.pools || [];
     state.activePool = null;
     renderPoolList(state.pools);
@@ -614,7 +623,7 @@ $('exportJsonBtn').addEventListener('click', () => {
   a.href = URL.createObjectURL(blob);
   a.download = `solana-trap-audit-${sym}.json`;
   a.click();
-  URL.revokeObjectURL(a.href);
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 });
 
 $('walletBtn').addEventListener('click', async () => {

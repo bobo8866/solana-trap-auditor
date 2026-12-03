@@ -16,12 +16,12 @@ export function isNonRetailHolder(label = '') {
 }
 
 export function isMatureDeepPool({ reserveUsd, ageHours, slip5k, vol24, fdvUsd = 0 }) {
-  const deepSingle = reserveUsd >= 500000 && (ageHours === null || ageHours >= 168) && slip5k < 2.0 && (vol24 === undefined || vol24 >= 10000);
-  const multiVenueBlueChip = reserveUsd >= 150000 && (ageHours === null || ageHours >= 720) && fdvUsd >= 100000000 && (vol24 === undefined || vol24 >= 50000);
+  const deepSingle = reserveUsd >= 500000 && ageHours !== null && ageHours >= 168 && slip5k < 2.0 && (vol24 === undefined || vol24 >= 10000);
+  const multiVenueBlueChip = reserveUsd >= 150000 && ageHours !== null && ageHours >= 720 && fdvUsd >= 100000000 && (vol24 === undefined || vol24 >= 50000);
   return deepSingle || multiVenueBlueChip;
 }
 
-function scoreLiquidityBase({ reserveUsd, slip5k, slip10k, fdvLiq, ageHours, isMature }) {
+function scoreLiquidityBase({ reserveUsd, slip5k, slip10k, fdvLiq, ageHours, isMature, dexName = '' }) {
   const findings = [];
   let dimLiq = 0;
 
@@ -47,11 +47,22 @@ function scoreLiquidityBase({ reserveUsd, slip5k, slip10k, fdvLiq, ageHours, isM
     });
   }
 
+  if (/dlmm|clmm|whirlpool/i.test(dexName)) {
+    findings.push({
+      level: 'warn',
+      dim: 'Liquidity',
+      text: `${dexName} uses concentrated/bin liquidity — CPMM estimate is a lower bound; single-sided or out-of-range bins can cause sharply higher exit slippage.`,
+    });
+  }
+
   if (isMature) {
+    const matureDesc = reserveUsd >= 500000
+      ? 'Mature multi-venue pool (>= $500k reserve & >= 7d age)'
+      : 'Mature multi-venue blue-chip pool (>= $150k reserve, >= 30d age & >= $100M FDV)';
     findings.push({
       level: 'ok',
       dim: 'Liquidity',
-      text: 'Mature multi-venue pool (>= $500k reserve & >= 7d age): single-pool FDV/Liquidity overhang penalty exempted.',
+      text: `${matureDesc}: single-pool FDV/Liquidity overhang penalty exempted.`,
     });
   } else if (fdvLiq >= 50) {
     dimLiq += 7;
@@ -233,7 +244,7 @@ export function quickAssessPool(pool, includedMap) {
   };
 }
 
-export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartRaw, tradersRaw }) {
+export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartRaw, tradersRaw, mintInfoRaw = null }) {
   const findings = [];
   const p = poolSummary;
   const isMature = Boolean(p.isDeepMature);
@@ -254,6 +265,7 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
     fdvLiq: p.fdvLiq,
     ageHours: p.ageHours,
     isMature,
+    dexName: p.dexName,
   });
   const dimLiq = liqRes.dimLiq;
   findings.push(...liqRes.findings);
@@ -340,8 +352,12 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
     .filter((pt) => Number.isFinite(pt[0]) && pt[1] >= 0)
     .sort((a, b) => a[0] - b[0]);
 
+  const alignedHolders = (candles.length >= 2 && holderSeries.length >= 2)
+    ? holderSeries.filter((pt) => pt[0] >= candles[0].ts - 3600000)
+    : holderSeries;
+  const hWin = alignedHolders.length >= 2 ? alignedHolders : holderSeries;
   const latestHolders = holderSeries.length ? holderSeries[holderSeries.length - 1][1] : null;
-  const firstHolders = holderSeries.length ? holderSeries[0][1] : null;
+  const firstHolders = hWin.length ? hWin[0][1] : null;
   const holderDeltaPct = firstHolders && firstHolders > 0
     ? Number((((latestHolders - firstHolders) / firstHolders) * 100).toFixed(1))
     : null;
@@ -359,8 +375,8 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
   }
 
   let priceOverHolderWindowPct = null;
-  if (candles.length >= 2 && holderSeries.length >= 2) {
-    const startTs = holderSeries[0][0];
+  if (candles.length >= 2 && hWin.length >= 2) {
+    const startTs = hWin[0][0];
     const matching = candles.filter((c) => c.ts >= startTs - 3600000);
     const refStart = matching.length >= 2 ? matching[0].c : candles[0].c;
     const refEnd = candles[candles.length - 1].c;
@@ -463,7 +479,8 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
     const soldRatio = buyAmt > 0 ? Math.min(100, (sellAmt / buyAmt) * 100) : (sellAmt > 0 ? 100 : 0);
 
     const rawZeroBuy = (buys === 0 && sells > 0 && (sellUsd >= 500 || realizedUsd >= 500))
-      || (buyAmt === 0 && sellAmt > 0 && sellUsd >= 500);
+      || (buyAmt === 0 && sellAmt > 0 && sellUsd >= 500)
+      || (buyAmt > 0 && sellAmt > buyAmt * 2.5 && sellUsd >= 500);
     const isZeroBuyInsider = !isMature && rawZeroBuy;
     const isCexTransferSeller = isMature && rawZeroBuy;
     const isMevBot = (buys + sells) >= 200;
@@ -502,6 +519,7 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
   // Exclude MEV bots from Smart-Money Sold % so arb bots never distort human holder exit ratio
   const humanBuyers = traders.filter((t) => !t.isMevBot && !t.isZeroBuyInsider && !t.isCexTransferSeller && t.buyUsd > 0);
   const nonMevAll = traders.filter((t) => !t.isMevBot);
+  const sumRealizedNonMev = nonMevAll.reduce((s, t) => s + t.realizedUsd, 0);
 
   let topTradersSoldPct = null;
   let soldBasis = 'non-MEV traders';
@@ -551,20 +569,20 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
         text: `MEV / Arb bot extraction: ${mevBots.length} high-frequency bot(s) ran ${mevTxCount.toLocaleString()} trades and extracted $${Math.round(mevExtractedUsd).toLocaleString()} (excluded from human exit ratio).`,
       });
     }
-    if (topTradersSoldPct !== null) {
-      if (topTradersSoldPct >= 80 && sumRealized > 0) {
+    if (topTradersSoldPct !== null && soldBasis !== 'MEV-only cohort') {
+      if (topTradersSoldPct >= 80 && sumRealizedNonMev > 0) {
         dimTraders += 12;
         findings.push({
           level: 'danger',
           dim: 'Top Traders',
-          text: `Smart money already exited: ${topTradersSoldPct}% sold across ${soldBasis} ($${Math.round(sumRealized).toLocaleString()} total realized PnL${humanBuyers.length ? `, ${exitedCount}/${humanBuyers.length} non-MEV wallets >=85% out` : ''}).`,
+          text: `Smart money already exited: ${topTradersSoldPct}% sold across ${soldBasis} ($${Math.round(sumRealizedNonMev).toLocaleString()} non-MEV realized PnL${humanBuyers.length ? `, ${exitedCount}/${humanBuyers.length} non-MEV wallets >=85% out` : ''}).`,
         });
-      } else if (topTradersSoldPct >= 55 && sumRealized > 0) {
+      } else if (topTradersSoldPct >= 55 && sumRealizedNonMev > 0) {
         dimTraders += 7;
         findings.push({
           level: 'warn',
           dim: 'Top Traders',
-          text: `Heavy profit-taking underway: ${topTradersSoldPct}% sold across ${soldBasis} ($${Math.round(sumRealized).toLocaleString()} realized).`,
+          text: `Heavy profit-taking underway: ${topTradersSoldPct}% sold across ${soldBasis} ($${Math.round(sumRealizedNonMev).toLocaleString()} non-MEV realized).`,
         });
       } else if (traders.length > 0) {
         findings.push({
@@ -573,12 +591,12 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
           text: `Non-MEV top traders still holding majority (${(100 - topTradersSoldPct).toFixed(1)}% remaining, $${Math.round(sumUnrealized).toLocaleString()} unrealized PnL).`,
         });
       }
-      if (sumRealized > p.reserveUsd * 0.4 && p.reserveUsd > 0) {
+      if (sumRealizedNonMev > p.reserveUsd * 0.4 && p.reserveUsd > 0) {
         dimTraders += 7;
         findings.push({
           level: 'danger',
           dim: 'Top Traders',
-          text: `Pool drain warning: Top-10 traders already extracted $${Math.round(sumRealized).toLocaleString()} — ${Math.round((sumRealized / p.reserveUsd) * 100)}% of current pool reserve.`,
+          text: `Pool drain warning: Non-MEV top traders already extracted $${Math.round(sumRealizedNonMev).toLocaleString()} — ${Math.round((sumRealizedNonMev / p.reserveUsd) * 100)}% of current pool reserve.`,
         });
       }
     }
@@ -607,6 +625,57 @@ export function runDeepAudit({ poolSummary, ohlcvList, holdersRaw, holdersChartR
       dim: 'Coverage',
       text: `Partial indexing (${coveredCount}/4 dimensions available): score is normalized across indexed signals to prevent false Low-Risk ratings on newly launched pools.`,
     });
+  }
+
+  if (p.reserveUsd <= 0) {
+    totalScore = Math.max(totalScore, 85);
+  }
+
+  const mintParsed = mintInfoRaw?.value?.data?.parsed?.info || null;
+  if (mintParsed) {
+    const hasFreeze = Boolean(mintParsed.freezeAuthority);
+    const hasMint = Boolean(mintParsed.mintAuthority);
+    const exts = Array.isArray(mintParsed.extensions) ? mintParsed.extensions : [];
+    const feeExt = exts.find((e) => e?.extension === 'transferFeeConfig');
+    const feeBps = num(feeExt?.state?.newerTransferFee?.transferFeeBasisPoints ?? feeExt?.state?.olderTransferFee?.transferFeeBasisPoints);
+    const hasPermDelegate = exts.some((e) => e?.extension === 'permanentDelegate' && e?.state?.delegate);
+
+    if (hasFreeze) {
+      if (!isMature) totalScore = Math.min(100, Math.max(totalScore + 25, 65));
+      findings.unshift({
+        level: isMature ? 'warn' : 'danger',
+        dim: 'Mint Auth',
+        text: isMature
+          ? 'Freeze Authority is active on a mature/regulated asset (common for custodial tokens).'
+          : 'CRITICAL HONEYPOT RISK: Freeze Authority is NOT revoked — issuer can freeze buyer wallets and block sells.',
+      });
+    }
+    if (hasMint) {
+      if (!isMature) totalScore = Math.min(100, totalScore + 12);
+      findings.unshift({
+        level: isMature ? 'warn' : 'danger',
+        dim: 'Mint Auth',
+        text: isMature
+          ? 'Mint Authority is active on a mature/regulated asset.'
+          : 'Inflation rug risk: Mint Authority is NOT revoked — issuer can mint unlimited supply into the pool.',
+      });
+    }
+    if (hasPermDelegate) {
+      if (!isMature) totalScore = Math.min(100, Math.max(totalScore + 20, 65));
+      findings.unshift({
+        level: 'danger',
+        dim: 'Token-2022',
+        text: 'CRITICAL Token-2022 risk: Permanent Delegate extension is enabled — authority can drain or burn tokens from any holder.',
+      });
+    }
+    if (feeBps > 0) {
+      if (!isMature && feeBps >= 500) totalScore = Math.min(100, totalScore + 10);
+      findings.unshift({
+        level: feeBps >= 500 ? 'danger' : 'warn',
+        dim: 'Token-2022',
+        text: `Token-2022 transfer tax active: ${(feeBps / 100).toFixed(2)}% (${feeBps} bps) deducted on transfers/swaps.`,
+      });
+    }
   }
 
   let verdict = 'LOW RISK';

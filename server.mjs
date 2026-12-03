@@ -12,7 +12,7 @@ function loadApiKey() {
   const envPath = path.join(__dirname, '.env');
   if (fs.existsSync(envPath)) {
     const m = fs.readFileSync(envPath, 'utf8').match(/^CG_API_KEY=(.+)$/m);
-    if (m) return m[1].trim();
+    if (m) return m[1].split('#')[0].trim().replace(/^['"]|['"]$/g, '');
   }
   return '';
 }
@@ -28,6 +28,7 @@ const HOST = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
 const RATE_LIMIT_HEAVY = Number(process.env.RATE_LIMIT_HEAVY || 40);
 const RATE_LIMIT_LIGHT = Number(process.env.RATE_LIMIT_LIGHT || 120);
 const RATE_WINDOW_MS = 60000;
+const SOL_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const CG_BASE = 'https://pro-api.coingecko.com/api/v3';
 const CG_HEADERS = { 'x-cg-pro-api-key': API_KEY, accept: 'application/json' };
@@ -54,7 +55,10 @@ const SEC_HEADERS = {
 const rateBuckets = new Map();
 function getClientIp(req) {
   const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  if (typeof xff === 'string' && xff.trim()) {
+    const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
   return req.socket?.remoteAddress || 'unknown';
 }
 
@@ -75,6 +79,9 @@ function checkRateLimit(req, bucket, limit) {
   if (rateBuckets.size > 2000) {
     for (const [k, arr] of rateBuckets) {
       if (!arr.length || arr[arr.length - 1] <= cutoff) rateBuckets.delete(k);
+    }
+    while (rateBuckets.size > 5000) {
+      rateBuckets.delete(rateBuckets.keys().next().value);
     }
   }
   return { allowed: true, limit, remaining: Math.max(0, limit - hits.length), retryAfterSec: 0 };
@@ -112,7 +119,7 @@ async function cgFetch(apiPath, ttlMs = 60000) {
   return data;
 }
 
-async function solRpc(method, params) {
+async function solRpc(method, params, timeoutMs = 4500) {
   let lastErr = null;
   for (const rpcUrl of SOL_RPCS) {
     try {
@@ -120,7 +127,7 @@ async function solRpc(method, params) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-        signal: AbortSignal.timeout(9000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
       const json = await res.json();
@@ -184,13 +191,17 @@ function serveStatic(reqPath, res) {
     ...SEC_HEADERS,
     'content-type': MIME[ext] || 'application/octet-stream',
   });
-  fs.createReadStream(full).pipe(res);
+  const stream = fs.createReadStream(full);
+  stream.on('error', () => { if (!res.headersSent) res.writeHead(500, SEC_HEADERS); res.end(); });
+  stream.pipe(res);
 }
 
 async function handlePools(url, res, rlHeaders) {
   const sort = url.searchParams.get('sort') || 'h24_trending';
-  const minLiq = url.searchParams.get('min_liq') || '5000';
-  const maxLiq = url.searchParams.get('max_liq') || '5000000';
+  const rawMin = Number(url.searchParams.get('min_liq') ?? 5000);
+  const rawMax = Number(url.searchParams.get('max_liq') ?? 5000000);
+  const minLiq = Number.isFinite(rawMin) && rawMin >= 0 ? Math.round(rawMin) : 5000;
+  const maxLiq = Number.isFinite(rawMax) && rawMax > minLiq ? Math.round(rawMax) : Math.max(minLiq + 1000, 5000000);
   const allowedSort = new Set(['h24_trending', 'h24_volume_usd_desc', 'pool_created_at_desc', 'h24_tx_count_desc']);
   const safeSort = allowedSort.has(sort) ? sort : 'h24_trending';
 
@@ -211,6 +222,14 @@ async function handlePools(url, res, rlHeaders) {
   sendJson(res, 200, { pools, fetchedAt: new Date().toISOString() }, rlHeaders);
 }
 
+function rankPool(p) {
+  const fakeReserve = p.ageHours !== null && p.ageHours < 48 && p.reserveUsd > 5000000 && p.vol24 < p.reserveUsd * 0.005;
+  if (fakeReserve) return -1;
+  const activeBonus = p.vol24 >= 10000 ? 1 : 0.05;
+  const matureBonus = (p.ageHours === null || p.ageHours >= 48) ? 1.25 : 0.6;
+  return (Math.min(p.reserveUsd, 50000000) * 0.75 + Math.min(p.vol24, 50000000) * 0.25) * activeBonus * matureBonus;
+}
+
 async function handleSearch(url, res, rlHeaders) {
   const q = (url.searchParams.get('q') || '').trim();
   if (!q) return sendJson(res, 400, { error: 'Query is required' }, rlHeaders);
@@ -222,13 +241,6 @@ async function handleSearch(url, res, rlHeaders) {
       if (tokPools?.data?.length) {
         const inc = mapIncluded(tokPools.included);
         const all = tokPools.data.map((p) => quickAssessPool(p, inc));
-        const rankPool = (p) => {
-          const fakeReserve = p.ageHours !== null && p.ageHours < 48 && p.reserveUsd > 5000000 && p.vol24 < p.reserveUsd * 0.005;
-          if (fakeReserve) return -1;
-          const activeBonus = p.vol24 >= 10000 ? 1 : 0.05;
-          const matureBonus = (p.ageHours === null || p.ageHours >= 48) ? 1.25 : 0.6;
-          return (Math.min(p.reserveUsd, 50000000) * 0.75 + Math.min(p.vol24, 50000000) * 0.25) * activeBonus * matureBonus;
-        };
         const baseMatches = all.filter((p) => p.tokenAddress === q).sort((a, b) => rankPool(b) - rankPool(a));
         const otherMatches = all.filter((p) => p.tokenAddress !== q).sort((a, b) => rankPool(b) - rankPool(a));
         const pools = [...baseMatches, ...otherMatches].slice(0, 8);
@@ -252,19 +264,24 @@ async function handleSearch(url, res, rlHeaders) {
 
 async function handleAudit(url, res, rlHeaders) {
   const poolAddr = (url.searchParams.get('pool') || '').trim();
-  const tokenAddrParam = (url.searchParams.get('token') || '').trim();
-  if (!poolAddr) return sendJson(res, 400, { error: 'pool parameter required' }, rlHeaders);
+  if (!SOL_ADDR_RE.test(poolAddr)) {
+    return sendJson(res, 400, { error: 'Valid Solana pool address required' }, rlHeaders);
+  }
 
   const poolRaw = await cgFetch(`/onchain/networks/solana/pools/${poolAddr}?include=base_token,quote_token,dex`, 45000);
   const inc = mapIncluded(poolRaw.included);
   const poolSummary = quickAssessPool(poolRaw.data, inc);
-  const tokenAddr = tokenAddrParam || poolSummary.tokenAddress;
+  const tokenAddr = poolSummary.tokenAddress;
+  if (!SOL_ADDR_RE.test(tokenAddr)) {
+    return sendJson(res, 502, { error: 'Unable to resolve valid token mint from pool' }, rlHeaders);
+  }
 
-  const [ohlcvRes, holdersRes, hChartRes, tradersRes] = await Promise.allSettled([
-    cgFetch(`/onchain/networks/solana/pools/${poolAddr}/ohlcv/hour?limit=72`, 60000),
+  const [ohlcvRes, holdersRes, hChartRes, tradersRes, mintRes] = await Promise.allSettled([
+    cgFetch(`/onchain/networks/solana/pools/${poolAddr}/ohlcv/hour?limit=168`, 60000),
     cgFetch(`/onchain/networks/solana/tokens/${tokenAddr}/top_holders?holders=15`, 90000),
     cgFetch(`/onchain/networks/solana/tokens/${tokenAddr}/holders_chart?days=7`, 90000),
     cgFetch(`/onchain/networks/solana/tokens/${tokenAddr}/top_traders?traders=10`, 90000),
+    solRpc('getAccountInfo', [tokenAddr, { encoding: 'jsonParsed' }], 3000),
   ]);
 
   const audit = runDeepAudit({
@@ -273,6 +290,7 @@ async function handleAudit(url, res, rlHeaders) {
     holdersRaw: holdersRes.status === 'fulfilled' ? holdersRes.value?.data?.attributes?.holders : [],
     holdersChartRaw: hChartRes.status === 'fulfilled' ? hChartRes.value?.data?.attributes?.token_holders_list : [],
     tradersRaw: tradersRes.status === 'fulfilled' ? tradersRes.value?.data?.attributes?.traders : [],
+    mintInfoRaw: mintRes.status === 'fulfilled' ? mintRes.value : null,
   });
 
   audit.endpointStatus = {
@@ -280,6 +298,7 @@ async function handleAudit(url, res, rlHeaders) {
     topHolders: holdersRes.status === 'fulfilled',
     holdersChart: hChartRes.status === 'fulfilled',
     topTraders: tradersRes.status === 'fulfilled',
+    mintAuth: mintRes.status === 'fulfilled',
   };
 
   sendJson(res, 200, audit, rlHeaders);
@@ -327,6 +346,10 @@ async function handleWallet(url, res, rlHeaders) {
     solRpc('getTokenAccountsByOwner', [address, { programId: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' }, { encoding: 'jsonParsed' }]),
     solRpc('getTokenAccountsByOwner', [address, { programId: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb' }, { encoding: 'jsonParsed' }]),
   ]);
+
+  if (balRes.status === 'rejected' && splRes.status === 'rejected' && spl22Res.status === 'rejected') {
+    return sendJson(res, 503, { error: 'Solana RPC temporarily unavailable or rate-limited. Please retry.' }, rlHeaders);
+  }
 
   const solBalance = balRes.status === 'fulfilled' ? (Number(balRes.value?.value || 0) / 1e9) : 0;
   const rawAccounts = [
@@ -387,7 +410,12 @@ async function handleWallet(url, res, rlHeaders) {
     const r = poolChecks[i];
     if (r.status !== 'fulfilled' || !r.value?.data?.length) continue;
     const inc = mapIncluded(r.value.included);
-    const topPool = quickAssessPool(r.value.data[0], inc);
+    const allPools = r.value.data.map((p) => quickAssessPool(p, inc));
+    const baseMatches = allPools
+      .filter((p) => p.tokenAddress === c.mint)
+      .sort((a, b) => rankPool(b) - rankPool(a));
+    const topPool = baseMatches[0];
+    if (!topPool) continue;
     const bagUsd = c.amount * topPool.priceUsd;
     if (bagUsd < 1) continue;
     const personalSlipPct = calcSlippagePct(bagUsd, topPool.reserveUsd);
@@ -454,10 +482,10 @@ async function handleWallet(url, res, rlHeaders) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const url = new URL(req.url || '/', 'http://localhost');
 
     if (url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, version: '2.2.2', service: 'Solana Long-Tail Liquidity & Trap Auditor' });
+      return sendJson(res, 200, { ok: true, version: '2.3.0', service: 'Solana Long-Tail Liquidity & Trap Auditor' });
     }
 
     if (url.pathname.startsWith('/api/')) {
@@ -488,5 +516,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Solana Trap Auditor v2.2 running at http://${HOST}:${PORT}`);
+  console.log(`Solana Trap Auditor v2.3.0 running at http://${HOST}:${PORT}`);
 });
