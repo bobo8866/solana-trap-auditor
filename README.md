@@ -1,5 +1,8 @@
 # Solana Long-Tail Liquidity & Trap Auditor (v2.3)
 
+**Live Demo:** [https://solana-trap-auditor.onrender.com](https://solana-trap-auditor.onrender.com)  
+*(Hosted on Render Free Tier — first load after inactivity may take ~50s to wake up.)*
+
 **A zero-dependency quantitative diagnostic terminal that exposes thin-pool exit traps, unrevoked Solana Mint/Freeze honeypots, wash turnover, post-dump bagholder lock-ins, asymmetric insider dumping, and MEV bot extraction across Solana long-tail pools.**
 
 Built for the **Superteam Earn x CoinGecko Long Tail Hackathon** (`Analytics, Data & Media` track).
@@ -68,7 +71,7 @@ Standard Solana token dashboards highlight headline `24h +1,000%` pumps while bu
 **Prerequisites:** Node.js `v22+` and a CoinGecko Analyst/Pro API key.
 
 ```bash
-git clone https://github.com/<YOUR_GITHUB_USERNAME>/solana-trap-auditor.git
+git clone https://github.com/bobo8866/solana-trap-auditor.git
 cd solana-trap-auditor
 cp .env.example .env
 # Set CG_API_KEY in .env (and optionally SOLANA_RPC_URL)
